@@ -13,6 +13,33 @@ import { DuckumentsSettingTab } from "./ui/SettingsTab";
 import { LogView, LOG_VIEW_TYPE } from "./ui/LogView";
 import { logger } from "./log";
 
+// Sensitive vault fields live in Obsidian's SecretStorage (OS keychain), never
+// in data.json. We persist only id + name; the rest is read back on load.
+const SECRET_KEYS = [
+  "couchURI",
+  "username",
+  "password",
+  "dbName",
+  "passphrase",
+] as const;
+const secretId = (vaultId: string): string => `duckuments-vault-${vaultId}`;
+
+function pickSecrets(v: RemoteVault): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const k of SECRET_KEYS) out[k] = v[k];
+  return out;
+}
+
+function stripSecrets(v: RemoteVault): RemoteVault {
+  const out = { ...v };
+  for (const k of SECRET_KEYS) out[k] = "";
+  return out;
+}
+
+function hasPlaintextSecret(v: RemoteVault): boolean {
+  return SECRET_KEYS.some((k) => v[k] !== "");
+}
+
 const STATUS: Record<SyncStatus, { icon: string; cls: string; label: string }> =
   {
     off: { icon: "⊘", cls: "", label: "LiveSync idle" },
@@ -45,7 +72,7 @@ export default class DuckumentsLiveSync extends Plugin {
       this.app,
       this.settings,
       // persist seq without saveSettings() — that would restart live sync.
-      () => this.saveData(this.settings),
+      () => this.persist(),
       (s, m) => this.renderStatus(s, m),
     );
     this.renderStatus("off");
@@ -96,7 +123,9 @@ export default class DuckumentsLiveSync extends Plugin {
 
     // Register vault events after layout is ready so the initial file scan
     // doesn't fire a storm of "create" events.
-    this.app.workspace.onLayoutReady(() => {
+    this.app.workspace.onLayoutReady(async () => {
+      // Pull credentials out of the keychain before the engine connects.
+      await this.hydrateSecrets();
       this.registerVaultEvents();
       void this.engine.configure(
         getDefaultVault(this.settings),
@@ -220,8 +249,58 @@ export default class DuckumentsLiveSync extends Plugin {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, data);
   }
 
+  // Read each vault's secrets from the keychain (and migrate any legacy
+  // plaintext out of data.json). Called from onLayoutReady, not loadSettings:
+  // app.secretStorage is guaranteed initialised by then, and nothing touches
+  // credentials earlier (the engine only connects inside onLayoutReady).
+  async hydrateSecrets(): Promise<void> {
+    const ss = this.app.secretStorage;
+    if (!ss) {
+      // Shouldn't happen: manifest requires Obsidian 1.11+. Fail loudly rather
+      // than silently leaving credentials in plaintext in data.json.
+      const msg =
+        "SecretStorage unavailable — credentials stay in data.json. Update Obsidian to 1.11+.";
+      logger.log("ERROR: " + msg);
+      new Notice("LiveSync: " + msg);
+      return;
+    }
+    let migrated = 0;
+    for (const v of this.settings.vaults) {
+      const raw = ss.getSecret(secretId(v.id));
+      if (raw) {
+        try {
+          Object.assign(v, JSON.parse(raw) as Partial<RemoteVault>);
+        } catch {
+          logger.log(
+            `ERROR: corrupt secret for vault ${v.id}; re-enter its details in settings`,
+          );
+        }
+      } else if (hasPlaintextSecret(v)) {
+        migrated++; // legacy plaintext in data.json
+      }
+    }
+    // Move any legacy plaintext secrets into the keychain and rewrite data.json.
+    if (migrated > 0) {
+      await this.persist();
+      const msg = `Moved ${migrated} vault${migrated > 1 ? "s" : ""} from data.json into the OS keychain.`;
+      logger.log(msg);
+      new Notice("LiveSync: " + msg);
+    }
+  }
+
+  // Store each vault's secrets in the keychain; persist only id + name to disk.
+  private async persist(): Promise<void> {
+    const ss = this.app.secretStorage;
+    const vaults = this.settings.vaults.map((v) => {
+      if (!ss) return v; // ponytail: no keychain -> keep creds rather than lose them; manifest makes this unreachable
+      ss.setSecret(secretId(v.id), JSON.stringify(pickSecrets(v)));
+      return stripSecrets(v);
+    });
+    await this.saveData({ ...this.settings, vaults });
+  }
+
   async saveSettings(): Promise<void> {
-    await this.saveData(this.settings);
+    await this.persist();
     await this.engine?.configure(
       getDefaultVault(this.settings),
       this.settings.liveSync,
